@@ -1,0 +1,8 @@
+{
+  "ProxyHost": "127.0.0.1",
+  "ProxyPort": 10808,
+  "ProxyScheme": "http",
+  "ConnectTimeoutMs": 2000,
+  "ExitWaitSeconds": 300,
+  "StartupWaitSeconds": 180
+}

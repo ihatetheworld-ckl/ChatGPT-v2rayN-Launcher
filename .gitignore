@@ -1,0 +1,20 @@
+# Local runtime state and diagnostics
+logs/
+backups/
+.launcher-test-*/
+Autostart.backup.json
+*.log
+*.lnk
+
+# Local tools and credentials
+.tools/
+.env
+.env.*
+*.local.json
+
+# Editor and operating-system files
+.vs/
+.idea/
+.DS_Store
+Thumbs.db
+Desktop.ini

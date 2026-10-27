@@ -4,5 +4,6 @@
   "ProxyScheme": "http",
   "ConnectTimeoutMs": 2000,
   "ExitWaitSeconds": 300,
-  "StartupWaitSeconds": 180
+  "StartupWaitSeconds": 180,
+  "LaunchVerifySeconds": 30
 }

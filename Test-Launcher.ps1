@@ -15,7 +15,8 @@ $script:queries = 0
 $script:activated = $false
 $script:tcpCalls = 0
 function Get-LauncherConfig {
-    [pscustomobject]@{ ProxyHost='127.0.0.1'; ProxyPort=10808; ProxyScheme='http'; ConnectTimeoutMs=2000; ExitWaitSeconds=10; StartupWaitSeconds=10 }
+    $verifySeconds = if ($env:LAUNCHER_TEST_CASE -eq 'ArgumentsLost') { 1 } else { 30 }
+    [pscustomobject]@{ ProxyHost='127.0.0.1'; ProxyPort=10808; ProxyScheme='http'; ConnectTimeoutMs=2000; ExitWaitSeconds=10; StartupWaitSeconds=10; LaunchVerifySeconds=$verifySeconds }
 }
 function Test-TcpPort {
     $script:tcpCalls++
@@ -40,19 +41,22 @@ function Get-RunningChatGptMainProcess {
     $script:queries++
     $line='ChatGPT.exe --proxy-server=http://127.0.0.1:10808'
     $path='C:\Mock\OpenAI.Codex_2\app\ChatGPT.exe'
+    if ($env:LAUNCHER_TEST_CASE -eq 'ProxyRecovered' -and $script:queries -gt 1) {
+        return [pscustomobject]@{ ProcessId=12345; ExecutablePath=$path; CommandLine=$line }
+    }
     if ($script:activated -or $env:LAUNCHER_TEST_CASE -in @('AlreadyProxied','AlreadyProxiedOffline','StartupExisting')) {
         if ($env:LAUNCHER_TEST_CASE -eq 'ArgumentsLost') { $line='ChatGPT.exe' }
         return [pscustomobject]@{ ProcessId=12345; ExecutablePath=$path; CommandLine=$line }
     }
-    if ($script:queries -eq 1 -and $env:LAUNCHER_TEST_CASE -in @('WaitForExit','OldVersion','NoWait','CheckOnly')) {
+    if ($script:queries -eq 1 -and $env:LAUNCHER_TEST_CASE -in @('WaitForExit','OldVersion','NoWait','CheckOnly','ProxyRecovered')) {
         if ($env:LAUNCHER_TEST_CASE -eq 'OldVersion') { $path='C:\Mock\OpenAI.Codex_1\app\ChatGPT.exe' }
         else { $line='ChatGPT.exe' }
-        return [pscustomobject]@{ ExecutablePath=$path; CommandLine=$line }
+        return [pscustomobject]@{ ProcessId=12345; ExecutablePath=$path; CommandLine=$line }
     }
 }
 function Start-PackagedApplication {
     param([string]$Aumid, [string[]]$Arguments)
-    if ($env:LAUNCHER_TEST_CASE -in @('AlreadyProxied','AlreadyProxiedOffline')) {
+    if ($env:LAUNCHER_TEST_CASE -in @('AlreadyProxied','AlreadyProxiedOffline','ProxyRecovered')) {
         if ($Arguments.Count -ne 0) { throw 'Existing instance should only be activated.' }
         Write-Host 'MOCK_REUSE'
     } else {
@@ -95,6 +99,7 @@ try {
         @{ Name='ColdStart'; Code=0; Match='MOCK_LAUNCH' },
         @{ Name='WaitForExit'; Code=0; Match='MOCK_LAUNCH' },
         @{ Name='OldVersion'; Code=0; Match='MOCK_LAUNCH' },
+        @{ Name='ProxyRecovered'; Code=0; Match='MOCK_FOREGROUND' },
         @{ Name='AlreadyProxied'; Code=0; Match='MOCK_REUSE' },
         @{ Name='AlreadyProxiedOffline'; Code=0; Match='MOCK_FOREGROUND' },
         @{ Name='StartupExisting'; Code=0; Match='already running' },
@@ -103,7 +108,7 @@ try {
         @{ Name='CheckOnly'; Code=2; Match='WITHOUT' },
         @{ Name='PortClosed'; Code=1; Match='Cannot connect' },
         @{ Name='ApiFailed'; Code=1; Match='proxy check failed' },
-        @{ Name='ArgumentsLost'; Code=1; Match='no ChatGPT main process' }
+        @{ Name='ArgumentsLost'; Code=1; Match='no current ChatGPT main process' }
     )
     foreach ($case in $cases) {
         $env:LAUNCHER_TEST_CASE = $case.Name
@@ -117,6 +122,9 @@ try {
         }
         if ($case.Name -eq 'StartupExisting' -and $output -match 'MOCK_FOREGROUND|MOCK_REUSE|MOCK_LAUNCH') {
             throw 'Login startup must not steal focus from an existing client.'
+        }
+        if ($case.Name -eq 'ProxyRecovered' -and $output -match 'MOCK_LAUNCH') {
+            throw 'A client that recovered while waiting must not be relaunched.'
         }
         Write-Host "PASS $($case.Name) (exit $code)"
     }

@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$launcherVersion = '2.5.0'
+$launcherVersion = '2.6.0'
 
 trap {
     Stop-WithMessage "Launcher failed: $($_.Exception.Message)"
@@ -20,6 +20,7 @@ $defaultConfig = [ordered]@{
     ConnectTimeoutMs = 2000
     ExitWaitSeconds  = 300
     StartupWaitSeconds = 180
+    LaunchVerifySeconds = 30
 }
 
 function Stop-WithMessage([string]$Message) {
@@ -63,6 +64,7 @@ function Get-LauncherConfig {
         $config.ConnectTimeoutMs = [int]$config.ConnectTimeoutMs
         $config.ExitWaitSeconds = [int]$config.ExitWaitSeconds
         $config.StartupWaitSeconds = [int]$config.StartupWaitSeconds
+        $config.LaunchVerifySeconds = [int]$config.LaunchVerifySeconds
     } catch {
         Stop-WithMessage 'ProxyPort and timeout settings must be integers.'
     }
@@ -78,6 +80,9 @@ function Get-LauncherConfig {
     }
     if ($config.StartupWaitSeconds -lt 10 -or $config.StartupWaitSeconds -gt 3600) {
         Stop-WithMessage 'StartupWaitSeconds must be between 10 and 3600.'
+    }
+    if ($config.LaunchVerifySeconds -lt 10 -or $config.LaunchVerifySeconds -gt 300) {
+        Stop-WithMessage 'LaunchVerifySeconds must be between 10 and 300.'
     }
     if ($config.ProxyScheme -notin @('http', 'socks5')) {
         Stop-WithMessage "ProxyScheme must be 'http' or 'socks5'."
@@ -344,6 +349,14 @@ if (-not $installation) {
 }
 
 $running = @(Get-RunningChatGptMainProcess -Installation $installation)
+if (-not $CheckOnly) {
+    Write-Host "Installed package: $($installation.Package.Name) $($installation.Package.Version)"
+    foreach ($instance in $running) {
+        $instanceProxy = if (Test-RunningProxy -Process $instance -ProxyUrl $proxyUrl) { 'matching proxy argument' } else { 'proxy argument missing or different' }
+        $instanceVersion = if ($instance.ExecutablePath -ieq $installation.ExePath) { 'current package' } else { 'previous package' }
+        Write-Host "Existing main process $($instance.ProcessId): $instanceVersion; $instanceProxy; $($instance.ExecutablePath)"
+    }
+}
 
 # A normal application click must not depend on API/network availability or on
 # another launcher's mutex. Do this before either connectivity check.
@@ -435,7 +448,17 @@ if ($running.Count -gt 0) {
     $deadline = [DateTime]::UtcNow.AddSeconds($config.ExitWaitSeconds)
     do {
         Start-Sleep -Milliseconds 500
+        # Re-read the package while waiting: the Store can update it again.
+        $latestInstallation = Get-ChatGptInstallation
+        if ($latestInstallation) { $installation = $latestInstallation }
         $running = @(Get-RunningChatGptMainProcess -Installation $installation)
+        if ($running.Count -gt 0 -and @($running | Where-Object {
+            $_.ExecutablePath -ine $installation.ExePath -or -not (Test-RunningProxy -Process $_ -ProxyUrl $proxyUrl)
+        }).Count -eq 0) {
+            Write-Host 'A current client with the configured proxy started while waiting.'
+            if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running }
+            exit 0
+        }
     } while ($running.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
     if ($running.Count -gt 0) {
         Stop-WithMessage 'ChatGPT is still running. No processes were terminated. Fully quit it and try again.'
@@ -490,7 +513,7 @@ try {
         $process = Start-Process -FilePath $installation.ExePath -ArgumentList $arguments -WorkingDirectory (Split-Path -Parent $installation.ExePath) -PassThru
         Write-Host "Started ChatGPT process $($process.Id). Checking startup arguments..."
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    $deadline = [DateTime]::UtcNow.AddSeconds($config.LaunchVerifySeconds)
     $verified = $false
     do {
         Start-Sleep -Milliseconds 500
@@ -501,7 +524,7 @@ try {
         }
     } while ([DateTime]::UtcNow -lt $deadline)
     if (-not $verified) {
-        throw 'Activation returned, but no ChatGPT main process with the configured proxy argument was found. The updated client may have exited or discarded the arguments. Run Launcher.ps1 -CheckOnly for diagnostics.'
+        throw "Activation returned, but no current ChatGPT main process with the configured proxy argument was found within $($config.LaunchVerifySeconds) seconds. The client may have exited, been updated, or discarded the arguments. Run Launcher.ps1 -CheckOnly and inspect the startup log."
     }
     Write-Host 'ChatGPT startup verified: the configured proxy argument is present.' -ForegroundColor Green
     exit 0

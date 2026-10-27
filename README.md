@@ -1,6 +1,6 @@
 # ChatGPT / Codex v2rayN Launcher
 
-Windows 桌面客户端的代理启动器，当前版本 **2.5.0**。支持 Microsoft Store 安装的 `OpenAI.Codex`，并兼容部分旧版 ChatGPT 安装。
+Windows 桌面客户端的代理启动器，当前版本 **2.6.0**。支持 Microsoft Store 安装的 `OpenAI.Codex`，并兼容部分旧版 ChatGPT 安装。
 
 ## 功能
 
@@ -36,6 +36,9 @@ Windows 桌面客户端的代理启动器，当前版本 **2.5.0**。支持 Micr
 | `ConnectTimeoutMs` | `2000` | 端口检测超时，毫秒 |
 | `ExitWaitSeconds` | `300` | 等待客户端完全退出，秒 |
 | `StartupWaitSeconds` | `180` | 登录时等待代理和网络就绪，秒 |
+| `LaunchVerifySeconds` | `30` | 启动后等待进程与代理参数，秒，范围 10 至 300 |
+
+2.6.0 已检查 `OpenAI.Codex` 26.1021.3705.0 的安装入口和运行中的代理参数；更新期间若已有正确代理的新版进程启动，会直接复用该进程。
 
 ## 诊断与测试
 

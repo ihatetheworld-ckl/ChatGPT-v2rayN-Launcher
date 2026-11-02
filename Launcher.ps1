@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$launcherVersion = '2.6.0'
+$launcherVersion = '2.7.0'
 
 trap {
     Stop-WithMessage "Launcher failed: $($_.Exception.Message)"
@@ -19,7 +19,7 @@ $defaultConfig = [ordered]@{
     ProxyScheme      = 'http'
     ConnectTimeoutMs = 2000
     ExitWaitSeconds  = 300
-    StartupWaitSeconds = 180
+    StartupWaitSeconds = 0
     LaunchVerifySeconds = 30
 }
 
@@ -78,8 +78,8 @@ function Get-LauncherConfig {
     if ($config.ExitWaitSeconds -lt 10 -or $config.ExitWaitSeconds -gt 3600) {
         Stop-WithMessage 'ExitWaitSeconds must be between 10 and 3600.'
     }
-    if ($config.StartupWaitSeconds -lt 10 -or $config.StartupWaitSeconds -gt 3600) {
-        Stop-WithMessage 'StartupWaitSeconds must be between 10 and 3600.'
+    if ($config.StartupWaitSeconds -ne 0 -and ($config.StartupWaitSeconds -lt 10 -or $config.StartupWaitSeconds -gt 3600)) {
+        Stop-WithMessage 'StartupWaitSeconds must be 0 (unlimited) or between 10 and 3600.'
     }
     if ($config.LaunchVerifySeconds -lt 10 -or $config.LaunchVerifySeconds -gt 300) {
         Stop-WithMessage 'LaunchVerifySeconds must be between 10 and 300.'
@@ -132,13 +132,45 @@ function Test-OpenAiApiViaProxy([string]$ProxyUrl, [int]$TimeoutMs) {
         if ($status -eq 403 -and $body -match '(?i)unsupported[_ ]country|unsupported[_ ]region') {
             return [pscustomobject]@{ Passed = $false; Status = 'Unsupported region'; Detail = 'The proxy exit is rejected by OpenAI. Switch to another v2rayN node.' }
         }
-        if ($status -ge 200 -and $status -lt 500) {
+        if ($status -ge 200 -and $status -lt 300) {
             return [pscustomobject]@{ Passed = $true; Status = "HTTP $status"; Detail = 'OpenAI responded through the proxy.' }
         }
         return [pscustomobject]@{ Passed = $false; Status = "HTTP $status"; Detail = 'The OpenAI endpoint did not return a usable response through the proxy.' }
     } catch {
         return [pscustomobject]@{ Passed = $false; Status = 'Connection failed'; Detail = $_.Exception.Message }
     }
+}
+
+function Wait-ProxyReady($Config, [string]$ProxyUrl, [bool]$WaitForStartup) {
+    $deadline = $null
+    if (-not $WaitForStartup) {
+        $deadline = [DateTime]::UtcNow
+    } elseif ($Config.StartupWaitSeconds -gt 0) {
+        $deadline = [DateTime]::UtcNow.AddSeconds($Config.StartupWaitSeconds)
+    }
+    $lastStatus = $null
+    do {
+        $portReady = Test-TcpPort -HostName $Config.ProxyHost -Port $Config.ProxyPort -TimeoutMs $Config.ConnectTimeoutMs
+        if ($portReady) {
+            $check = Test-OpenAiApiViaProxy -ProxyUrl $ProxyUrl -TimeoutMs $Config.ConnectTimeoutMs
+            if ($check.Passed) {
+                Write-Host "Proxy ready: $ProxyUrl ($($check.Status))."
+                return $check
+            }
+            $status = "Proxy check failed ($($check.Status)): $($check.Detail)"
+        } else {
+            $status = "Cannot connect to $($Config.ProxyHost):$($Config.ProxyPort). Start v2rayN and check Launcher.config.json plus its HTTP/Mixed port."
+        }
+        if ($status -ne $lastStatus) {
+            Write-Host $status
+            if ($WaitForStartup) { Write-Host 'Waiting for the proxy to become usable before starting ChatGPT.' }
+            $lastStatus = $status
+        }
+        if ($null -ne $deadline -and [DateTime]::UtcNow -ge $deadline) {
+            return [pscustomobject]@{ Passed = $false; Status = 'Not ready'; Detail = $status }
+        }
+        Start-Sleep -Seconds 2
+    } while ($true)
 }
 
 function Initialize-PackagedApplicationSupport {
@@ -381,23 +413,9 @@ if (-not $CheckOnly) {
     }
 }
 
-$readyDeadline = [DateTime]::UtcNow
-if ($Startup -and -not $CheckOnly) { $readyDeadline = $readyDeadline.AddSeconds($config.StartupWaitSeconds) }
-do {
-    $proxyReady = Test-TcpPort -HostName $config.ProxyHost -Port $config.ProxyPort -TimeoutMs $config.ConnectTimeoutMs
-    if ($proxyReady) {
-        $openAiCheck = Test-OpenAiApiViaProxy -ProxyUrl $proxyUrl -TimeoutMs $config.ConnectTimeoutMs
-        if ($openAiCheck.Passed) { break }
-    }
-    if ([DateTime]::UtcNow -ge $readyDeadline) { break }
-    Start-Sleep -Seconds 2
-} while ($true)
-if (-not $proxyReady) {
-    Stop-WithMessage "Cannot connect to $($config.ProxyHost):$($config.ProxyPort). Start v2rayN and check Launcher.config.json plus its HTTP/Mixed port."
-}
-
+$openAiCheck = Wait-ProxyReady -Config $config -ProxyUrl $proxyUrl -WaitForStartup ([bool]($Startup -and -not $CheckOnly))
 if (-not $openAiCheck.Passed) {
-    Stop-WithMessage "OpenAI proxy check failed ($($openAiCheck.Status)): $($openAiCheck.Detail)"
+    Stop-WithMessage $openAiCheck.Detail
 }
 
 if ($CheckOnly) {
@@ -471,8 +489,10 @@ if ($running.Count -gt 0) {
     if (@(Get-RunningChatGptMainProcess -Installation $installation).Count -gt 0) {
         Stop-WithMessage 'ChatGPT restarted during the update. Fully quit it and try again so the proxy arguments can take effect.'
     }
-    if (-not (Test-TcpPort -HostName $config.ProxyHost -Port $config.ProxyPort -TimeoutMs $config.ConnectTimeoutMs)) {
-        Stop-WithMessage 'The proxy stopped while waiting. Start v2rayN and try again.'
+    # The proxy may have stopped or become unusable while the old process exited.
+    $openAiCheck = Wait-ProxyReady -Config $config -ProxyUrl $proxyUrl -WaitForStartup ([bool]$Startup)
+    if (-not $openAiCheck.Passed) {
+        Stop-WithMessage "Proxy became unavailable while waiting: $($openAiCheck.Detail)"
     }
 }
 

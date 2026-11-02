@@ -14,18 +14,24 @@ $mocks = @'
 $script:queries = 0
 $script:activated = $false
 $script:tcpCalls = 0
+$script:apiCalls = 0
 function Get-LauncherConfig {
     $verifySeconds = if ($env:LAUNCHER_TEST_CASE -eq 'ArgumentsLost') { 1 } else { 30 }
-    [pscustomobject]@{ ProxyHost='127.0.0.1'; ProxyPort=10808; ProxyScheme='http'; ConnectTimeoutMs=2000; ExitWaitSeconds=10; StartupWaitSeconds=10; LaunchVerifySeconds=$verifySeconds }
+    $waitSeconds = if ($env:LAUNCHER_TEST_CASE -eq 'StartupTimeout') { 1 } else { 0 }
+    [pscustomobject]@{ ProxyHost='127.0.0.1'; ProxyPort=10808; ProxyScheme='http'; ConnectTimeoutMs=2000; ExitWaitSeconds=10; StartupWaitSeconds=$waitSeconds; LaunchVerifySeconds=$verifySeconds }
 }
 function Test-TcpPort {
     $script:tcpCalls++
     if ($env:LAUNCHER_TEST_CASE -in @('AlreadyProxiedOffline','StartupExisting')) { throw 'Existing instance must bypass network probes.' }
     if ($env:LAUNCHER_TEST_CASE -eq 'StartupRetry' -and $script:tcpCalls -eq 1) { return $false }
-    return ($env:LAUNCHER_TEST_CASE -ne 'PortClosed')
+    if ($env:LAUNCHER_TEST_CASE -eq 'ProxyDropsAfterExit' -and $script:tcpCalls -eq 2) { return $false }
+    return ($env:LAUNCHER_TEST_CASE -notin @('PortClosed','StartupTimeout'))
 }
 function Test-OpenAiApiViaProxy {
-    [pscustomobject]@{ Passed=($env:LAUNCHER_TEST_CASE -ne 'ApiFailed'); Status='Mock HTTP 401'; Detail='mock' }
+    $script:apiCalls++
+    $passed = $env:LAUNCHER_TEST_CASE -ne 'ApiFailed'
+    if ($env:LAUNCHER_TEST_CASE -eq 'StartupApiRetry' -and $script:apiCalls -lt 3) { $passed = $false }
+    [pscustomobject]@{ Passed=$passed; Status='Mock HTTP'; Detail='mock' }
 }
 function Initialize-PackagedApplicationSupport {}
 function Start-Transcript {}
@@ -48,7 +54,7 @@ function Get-RunningChatGptMainProcess {
         if ($env:LAUNCHER_TEST_CASE -eq 'ArgumentsLost') { $line='ChatGPT.exe' }
         return [pscustomobject]@{ ProcessId=12345; ExecutablePath=$path; CommandLine=$line }
     }
-    if ($script:queries -eq 1 -and $env:LAUNCHER_TEST_CASE -in @('WaitForExit','OldVersion','NoWait','CheckOnly','ProxyRecovered')) {
+    if ($script:queries -eq 1 -and $env:LAUNCHER_TEST_CASE -in @('WaitForExit','OldVersion','NoWait','CheckOnly','ProxyRecovered','ProxyDropsAfterExit')) {
         if ($env:LAUNCHER_TEST_CASE -eq 'OldVersion') { $path='C:\Mock\OpenAI.Codex_1\app\ChatGPT.exe' }
         else { $line='ChatGPT.exe' }
         return [pscustomobject]@{ ProcessId=12345; ExecutablePath=$path; CommandLine=$line }
@@ -60,6 +66,8 @@ function Start-PackagedApplication {
         if ($Arguments.Count -ne 0) { throw 'Existing instance should only be activated.' }
         Write-Host 'MOCK_REUSE'
     } else {
+        if ($env:LAUNCHER_TEST_CASE -eq 'StartupApiRetry' -and $script:apiCalls -lt 3) { throw 'Started before proxy API became usable.' }
+        if ($env:LAUNCHER_TEST_CASE -eq 'ProxyDropsAfterExit' -and ($script:tcpCalls -lt 3 -or $script:apiCalls -lt 2)) { throw 'Started without rechecking the recovered proxy.' }
         if ($Arguments -notcontains '--proxy-server=http://127.0.0.1:10808') { throw 'Proxy argument missing.' }
         if ($Arguments -notcontains '--disable-quic') { throw 'QUIC argument missing.' }
         $script:activated = $true
@@ -75,7 +83,7 @@ function Show-ChatGptWindow {
 }
 if ($env:LAUNCHER_TEST_CASE -eq 'NoWait') { $NoWait = $true }
 if ($env:LAUNCHER_TEST_CASE -eq 'CheckOnly') { $CheckOnly = $true }
-if ($env:LAUNCHER_TEST_CASE -in @('StartupExisting','StartupRetry')) { $Startup = $true }
+if ($env:LAUNCHER_TEST_CASE -in @('StartupExisting','StartupRetry','StartupApiRetry','StartupTimeout','ProxyDropsAfterExit')) { $Startup = $true }
 '@
 
 try {
@@ -92,6 +100,21 @@ try {
         if ($_.Exception.Message -notmatch 'Windows did not allow') { throw }
     }
     Write-Host 'PASS WindowsInterop (actual C# compilation and PowerShell 5.1 types)'
+    # Exercise the real HTTP response classification without an external service.
+    $probeDefinition = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Test-OpenAiApiViaProxy' }, $false).Extent.Text
+    & {
+        param([string]$definition)
+        . ([scriptblock]::Create($definition))
+        function Get-Command { [pscustomobject]@{ Source='Invoke-FakeCurl' } }
+        function Invoke-FakeCurl { $global:LASTEXITCODE = 0; return "__STATUS__$script:fakeStatus" }
+        foreach ($status in @(200, 401, 301, 400, 403, 407, 500)) {
+            $script:fakeStatus = $status
+            $result = Test-OpenAiApiViaProxy -ProxyUrl 'http://127.0.0.1:10808' -TimeoutMs 2000
+            $expected = $status -in @(200, 401)
+            if ($result.Passed -ne $expected) { throw "Unexpected proxy readiness for HTTP $status." }
+        }
+    } $probeDefinition
+    Write-Host 'PASS ProxyHttpClassification (2xx and 401 accepted; redirects and errors rejected)'
     $testPath = Join-Path $testDir 'Launcher.ps1'
     ($prefix + "`r`n" + $mocks + "`r`n" + $runtime) | Set-Content -LiteralPath $testPath -Encoding UTF8
     $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -104,6 +127,9 @@ try {
         @{ Name='AlreadyProxiedOffline'; Code=0; Match='MOCK_FOREGROUND' },
         @{ Name='StartupExisting'; Code=0; Match='already running' },
         @{ Name='StartupRetry'; Code=0; Match='MOCK_LAUNCH' },
+        @{ Name='StartupApiRetry'; Code=0; Match='MOCK_LAUNCH' },
+        @{ Name='StartupTimeout'; Code=1; Match='Cannot connect' },
+        @{ Name='ProxyDropsAfterExit'; Code=0; Match='MOCK_LAUNCH' },
         @{ Name='NoWait'; Code=1; Match='already running' },
         @{ Name='CheckOnly'; Code=2; Match='WITHOUT' },
         @{ Name='PortClosed'; Code=1; Match='Cannot connect' },

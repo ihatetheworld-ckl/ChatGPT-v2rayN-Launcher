@@ -99,6 +99,28 @@ try {
         throw "ChatGPT.exe was not found at: $chatGptExe"
     }
 
+    # Export current paths for accelerator exclusion rules. Do not modify a
+    # third-party accelerator's private configuration or stop its processes.
+    $exclusionPaths = New-Object System.Collections.Generic.List[string]
+    $exclusionPaths.Add($chatGptExe)
+    $backend = Join-Path (Split-Path -Parent $chatGptExe) 'resources\codex.exe'
+    if (Test-Path -LiteralPath $backend -PathType Leaf) { $exclusionPaths.Add($backend) }
+    try {
+        $configuration = Get-Content -Raw -LiteralPath $installedConfig | ConvertFrom-Json
+        if ($configuration.ProxyHost -in @('127.0.0.1', 'localhost', '::1')) {
+            foreach ($listener in @(Get-NetTCPConnection -LocalPort $configuration.ProxyPort -State Listen -ErrorAction SilentlyContinue)) {
+                $owner = Get-CimInstance Win32_Process -Filter "ProcessId=$($listener.OwningProcess)" -ErrorAction SilentlyContinue
+                if ($owner.ExecutablePath -and -not $exclusionPaths.Contains($owner.ExecutablePath)) { $exclusionPaths.Add($owner.ExecutablePath) }
+            }
+        }
+        @('Executable paths for an accelerator process exclusion list, if supported:',
+          'Keep these processes outside game acceleration when driver-level interception breaks the local proxy.',
+          'Regenerate this file by rerunning the installer after a client update.', '') + @($exclusionPaths) |
+            Set-Content -LiteralPath (Join-Path $installDir 'Accelerator-exclusions.local.txt') -Encoding UTF8
+    } catch {
+        Write-Host 'Could not export accelerator exclusion paths.' -ForegroundColor Yellow
+    }
+
     # Use the packaged multi-resolution icon instead of ExtractAssociatedIcon,
     # which saves only one frame and becomes blurry when Explorer scales it.
     $theme = 'light'

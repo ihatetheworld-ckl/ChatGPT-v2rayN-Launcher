@@ -1,4 +1,4 @@
-﻿Codex / ChatGPT Windows + v2rayN 启动器 2.7.0
+﻿Codex / ChatGPT Windows + v2rayN 启动器 2.8.0
 ==================================================
 
 使用方法
@@ -52,9 +52,11 @@ Windows 登录自启动
   ProxyPort        HTTP/Mixed 端口，默认 10808
   ProxyScheme      Mixed/HTTP 用 http；纯 SOCKS 端口用 socks5
   ConnectTimeoutMs 端口检测超时，默认 2000 毫秒
-  ExitWaitSeconds  等待客户端完全退出的时间，默认 300 秒，范围 10 至 3600
+  ExitWaitSeconds  等待客户端完全退出，默认 0 表示持续等待；也可设 10 至 3600 秒
   StartupWaitSeconds 登录时等待代理及网络就绪，默认 0 表示持续等待；也可设 10 至 3600 秒
   LaunchVerifySeconds 启动后等待进程和代理参数，默认 30 秒，范围 10 至 300
+  InteractiveWaitSeconds 手动启动时等待代理切换恢复，默认 30 秒；0 表示不重试
+  ProxyReadyChecks 启动前连续成功的代理检测次数，默认 2，范围 1 至 5
 
 重新安装会保留已有配置值。若需立即报告正在运行的无代理进程而不等待，运行：
   ChatGPT-v2rayN.bat -NoWait
@@ -103,3 +105,12 @@ codex.exe 或所有子进程流量都经代理。检测到 Chromium 参数也不
 ----
 先运行 Configure-Autostart.ps1 -Restore，再删除桌面“ChatGPT (v2rayN)”快捷方式及
   %LOCALAPPDATA%\ChatGPT-v2rayN-Launcher
+
+古怪加速器兼容（2.8.0）
+------------------------
+激活已有窗口时同样携带代理参数，防止更新期间意外无代理启动。窗口前置被系统
+限制时只提示，不再误报整个启动失败。等待旧客户端退出不再默认 5 分钟超时。
+代理切换时重试并检测稳定性；忽略 curl 配置和旁路，SOCKS 检测由代理解析 DNS。
+日志记录古怪加速器状态及 10808 端口占用。安装器生成 Accelerator-exclusions.local.txt，
+列出当前客户端、后台 codex 和代理进程路径，供加速器支持的排除功能使用（如有）。
+启动器不会修改加速器私有设置，也不能保证绕过驱动层拦截或上游路由阻断。

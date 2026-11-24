@@ -7,7 +7,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$launcherVersion = '2.7.0'
+$launcherVersion = '2.8.0'
 
 trap {
     Stop-WithMessage "Launcher failed: $($_.Exception.Message)"
@@ -18,9 +18,11 @@ $defaultConfig = [ordered]@{
     ProxyPort        = 10808
     ProxyScheme      = 'http'
     ConnectTimeoutMs = 2000
-    ExitWaitSeconds  = 300
+    ExitWaitSeconds  = 0
     StartupWaitSeconds = 0
     LaunchVerifySeconds = 30
+    InteractiveWaitSeconds = 30
+    ProxyReadyChecks = 2
 }
 
 function Stop-WithMessage([string]$Message) {
@@ -65,6 +67,8 @@ function Get-LauncherConfig {
         $config.ExitWaitSeconds = [int]$config.ExitWaitSeconds
         $config.StartupWaitSeconds = [int]$config.StartupWaitSeconds
         $config.LaunchVerifySeconds = [int]$config.LaunchVerifySeconds
+        $config.InteractiveWaitSeconds = [int]$config.InteractiveWaitSeconds
+        $config.ProxyReadyChecks = [int]$config.ProxyReadyChecks
     } catch {
         Stop-WithMessage 'ProxyPort and timeout settings must be integers.'
     }
@@ -75,14 +79,20 @@ function Get-LauncherConfig {
     if ($config.ConnectTimeoutMs -lt 250 -or $config.ConnectTimeoutMs -gt 30000) {
         Stop-WithMessage 'ConnectTimeoutMs must be between 250 and 30000.'
     }
-    if ($config.ExitWaitSeconds -lt 10 -or $config.ExitWaitSeconds -gt 3600) {
-        Stop-WithMessage 'ExitWaitSeconds must be between 10 and 3600.'
+    if ($config.ExitWaitSeconds -ne 0 -and ($config.ExitWaitSeconds -lt 10 -or $config.ExitWaitSeconds -gt 3600)) {
+        Stop-WithMessage 'ExitWaitSeconds must be 0 (unlimited) or between 10 and 3600.'
     }
     if ($config.StartupWaitSeconds -ne 0 -and ($config.StartupWaitSeconds -lt 10 -or $config.StartupWaitSeconds -gt 3600)) {
         Stop-WithMessage 'StartupWaitSeconds must be 0 (unlimited) or between 10 and 3600.'
     }
     if ($config.LaunchVerifySeconds -lt 10 -or $config.LaunchVerifySeconds -gt 300) {
         Stop-WithMessage 'LaunchVerifySeconds must be between 10 and 300.'
+    }
+    if ($config.InteractiveWaitSeconds -lt 0 -or $config.InteractiveWaitSeconds -gt 300) {
+        Stop-WithMessage 'InteractiveWaitSeconds must be between 0 and 300.'
+    }
+    if ($config.ProxyReadyChecks -lt 1 -or $config.ProxyReadyChecks -gt 5) {
+        Stop-WithMessage 'ProxyReadyChecks must be between 1 and 5.'
     }
     if ($config.ProxyScheme -notin @('http', 'socks5')) {
         Stop-WithMessage "ProxyScheme must be 'http' or 'socks5'."
@@ -116,8 +126,10 @@ function Test-OpenAiApiViaProxy([string]$ProxyUrl, [int]$TimeoutMs) {
     try {
         $curl = Get-Command curl.exe -ErrorAction Stop
         $timeoutSeconds = [Math]::Max([Math]::Ceiling(($TimeoutMs * 3) / 1000), 5)
-        # Override inherited NO_PROXY so this probe really uses the explicit proxy.
-        $output = & $curl.Source -sS --max-time $timeoutSeconds --proxy $ProxyUrl --noproxy 'proxy-probe.invalid' -w "`n__STATUS__%{http_code}" https://api.openai.com/v1/models 2>&1
+        # Ignore .curlrc, inherited bypass rules and local SOCKS DNS resolution.
+        # --disable must be the first curl argument to suppress its config file.
+        $probeProxy = $ProxyUrl -replace '^socks5://', 'socks5h://'
+        $output = & $curl.Source --disable -sS --http1.1 --connect-timeout ([Math]::Max(1, [Math]::Ceiling($TimeoutMs / 1000))) --max-time $timeoutSeconds --proxy $probeProxy --noproxy 'proxy-probe.invalid' -w "`n__STATUS__%{http_code}" https://api.openai.com/v1/models 2>&1
         if ($LASTEXITCODE -ne 0) {
             return [pscustomobject]@{ Passed = $false; Status = 'Connection failed'; Detail = (($output | Out-String).Trim()) }
         }
@@ -141,24 +153,34 @@ function Test-OpenAiApiViaProxy([string]$ProxyUrl, [int]$TimeoutMs) {
     }
 }
 
-function Wait-ProxyReady($Config, [string]$ProxyUrl, [bool]$WaitForStartup) {
+function Wait-ProxyReady($Config, [string]$ProxyUrl, [bool]$WaitForStartup, [switch]$SingleCheck) {
     $deadline = $null
     if (-not $WaitForStartup) {
-        $deadline = [DateTime]::UtcNow
+        $deadline = [DateTime]::UtcNow.AddSeconds($Config.InteractiveWaitSeconds)
     } elseif ($Config.StartupWaitSeconds -gt 0) {
         $deadline = [DateTime]::UtcNow.AddSeconds($Config.StartupWaitSeconds)
     }
+    if ($SingleCheck) { $deadline = [DateTime]::UtcNow }
+    $requiredChecks = if ($SingleCheck) { 1 } else { $Config.ProxyReadyChecks }
+    $successes = 0
     $lastStatus = $null
     do {
         $portReady = Test-TcpPort -HostName $Config.ProxyHost -Port $Config.ProxyPort -TimeoutMs $Config.ConnectTimeoutMs
         if ($portReady) {
             $check = Test-OpenAiApiViaProxy -ProxyUrl $ProxyUrl -TimeoutMs $Config.ConnectTimeoutMs
             if ($check.Passed) {
-                Write-Host "Proxy ready: $ProxyUrl ($($check.Status))."
-                return $check
+                $successes++
+                if ($successes -ge $requiredChecks) {
+                    Write-Host "Proxy ready: $ProxyUrl ($($check.Status)); $successes successful check(s)."
+                    return $check
+                }
+                $status = "Confirming proxy stability ($successes/$requiredChecks)."
+            } else {
+                $successes = 0
+                $status = "Proxy check failed ($($check.Status)): $($check.Detail)"
             }
-            $status = "Proxy check failed ($($check.Status)): $($check.Detail)"
         } else {
+            $successes = 0
             $status = "Cannot connect to $($Config.ProxyHost):$($Config.ProxyPort). Start v2rayN and check Launcher.config.json plus its HTTP/Mixed port."
         }
         if ($status -ne $lastStatus) {
@@ -171,6 +193,34 @@ function Wait-ProxyReady($Config, [string]$ProxyUrl, [bool]$WaitForStartup) {
         }
         Start-Sleep -Seconds 2
     } while ($true)
+}
+
+function Get-ClientArguments([string]$ProxyUrl) {
+    $bypass = '<-loopback>;localhost;*.localhost;127.0.0.1;::1;10.*;169.254.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local'
+    return @("--proxy-server=$ProxyUrl", "--proxy-bypass-list=$bypass", '--disable-quic')
+}
+
+function Set-LauncherProxyEnvironment([string]$ProxyUrl) {
+    foreach ($name in @('HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY')) {
+        [Environment]::SetEnvironmentVariable($name, $ProxyUrl, 'Process')
+    }
+    # Narrow the inherited bypass list; never preserve wildcard/remote exclusions.
+    [Environment]::SetEnvironmentVariable('NO_PROXY', 'localhost,127.0.0.1,::1', 'Process')
+}
+
+function Write-NetworkDiagnostics($Config) {
+    try {
+        $accelerator = @(Get-Process -Name GuGuai -ErrorAction SilentlyContinue)
+        Write-Host "GuGuai accelerator running: $($accelerator.Count -gt 0)"
+        if ($Config.ProxyHost -in @('127.0.0.1', 'localhost', '::1')) {
+            foreach ($listener in @(Get-NetTCPConnection -LocalPort $Config.ProxyPort -State Listen -ErrorAction SilentlyContinue)) {
+                $owner = Get-Process -Id $listener.OwningProcess -ErrorAction SilentlyContinue
+                Write-Host "Proxy listener: $($listener.LocalAddress):$($listener.LocalPort); PID $($listener.OwningProcess); $($owner.ProcessName)"
+            }
+        }
+        $system = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+        Write-Host "Windows system proxy enabled: $($system.ProxyEnable -eq 1); PAC configured: $([bool]$system.AutoConfigURL)"
+    } catch { Write-Host 'Some network diagnostics were unavailable.' }
 }
 
 function Initialize-PackagedApplicationSupport {
@@ -290,10 +340,14 @@ function Test-RunningProxy($Process, [string]$ProxyUrl) {
     return $Process.CommandLine -match ('(?:^|[\s"])' + [regex]::Escape($expected) + '(?=$|[\s"])')
 }
 
-function Show-ChatGptWindow($Installation, [object[]]$Processes) {
+function Show-ChatGptWindow($Installation, [object[]]$Processes, [string]$ProxyUrl) {
     # Package activation also recreates a window when the app is in the tray.
+    # Always include proxy switches: an update can replace the process between
+    # our initial query and activation, turning a foreground request into a launch.
+    $activated = $false
     if ($Installation.Aumid) {
-        $null = Start-PackagedApplication -Aumid $Installation.Aumid -Arguments @()
+        $null = Start-PackagedApplication -Aumid $Installation.Aumid -Arguments (Get-ClientArguments -ProxyUrl $ProxyUrl)
+        $activated = $true
     }
     if (-not ('ChatGptV2rayN.WindowActivator' -as [type])) {
         Add-Type -TypeDefinition @'
@@ -347,12 +401,20 @@ namespace ChatGptV2rayN {
 '@
     }
     $ids = [uint32[]]@($Processes | ForEach-Object { $_.ProcessId })
-    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    for ($attempt = 0; $attempt -lt 20; $attempt++) {
+        if ($activated) {
+            $current = @(Get-RunningChatGptMainProcess -Installation $Installation)
+            if ($current.Count -gt 0) { $ids = [uint32[]]@($current | ForEach-Object { $_.ProcessId }) }
+        }
         if ([ChatGptV2rayN.WindowActivator]::Show($ids)) {
             Write-Host 'Existing client window brought to the foreground.'
             return
         }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 250
+    }
+    if ($activated) {
+        Write-Host 'Client activated. Windows kept focus in another window; select ChatGPT from the taskbar.' -ForegroundColor Yellow
+        return
     }
     throw 'The client was activated, but Windows did not allow its window to be brought to the foreground.'
 }
@@ -374,6 +436,8 @@ if ($proxyHostForUrl.Contains(':') -and -not $proxyHostForUrl.StartsWith('[')) {
     $proxyHostForUrl = "[$proxyHostForUrl]"
 }
 $proxyUrl = '{0}://{1}:{2}' -f $config.ProxyScheme, $proxyHostForUrl, $config.ProxyPort
+if (-not $CheckOnly) { Set-LauncherProxyEnvironment -ProxyUrl $proxyUrl }
+Write-NetworkDiagnostics -Config $config
 
 $installation = Get-ChatGptInstallation
 if (-not $installation) {
@@ -397,7 +461,7 @@ if (-not $CheckOnly -and $running.Count -gt 0) {
         $_.ExecutablePath -ine $installation.ExePath -or -not (Test-RunningProxy -Process $_ -ProxyUrl $proxyUrl)
     }).Count -gt 0
     if (-not $needsRestart) {
-        if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running }
+        if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running -ProxyUrl $proxyUrl }
         Write-Host 'Codex/ChatGPT is already running with the configured proxy argument.' -ForegroundColor Green
         exit 0
     }
@@ -413,7 +477,7 @@ if (-not $CheckOnly) {
     }
 }
 
-$openAiCheck = Wait-ProxyReady -Config $config -ProxyUrl $proxyUrl -WaitForStartup ([bool]($Startup -and -not $CheckOnly))
+$openAiCheck = Wait-ProxyReady -Config $config -ProxyUrl $proxyUrl -WaitForStartup ([bool]($Startup -and -not $CheckOnly)) -SingleCheck:$CheckOnly
 if (-not $openAiCheck.Passed) {
     Stop-WithMessage $openAiCheck.Detail
 }
@@ -458,14 +522,15 @@ if ($running.Count -gt 0) {
     Write-Host 'Codex/ChatGPT is running without the requested proxy, or is an older version.' -ForegroundColor Yellow
     Write-Host 'Save your work, then choose Quit/Exit from the Codex/ChatGPT system tray menu.' -ForegroundColor Yellow
     Write-Host 'Closing the app window alone may leave the background process running.' -ForegroundColor Yellow
-    Write-Host "Keep this launcher open. It will restart the app through $proxyUrl after you quit (up to $($config.ExitWaitSeconds) seconds)." -ForegroundColor Yellow
+    $waitDescription = if ($config.ExitWaitSeconds -eq 0) { 'no time limit' } else { "up to $($config.ExitWaitSeconds) seconds" }
+    Write-Host "The launcher will restart the app through $proxyUrl after you fully quit ($waitDescription)." -ForegroundColor Yellow
     if ($Quiet -and -not $Startup) {
         $popup = New-Object -ComObject WScript.Shell
         $null = $popup.Popup('Save your work and fully quit Codex/ChatGPT from its system tray menu. The proxy launcher will restart it automatically after you quit.', 20, 'Codex / ChatGPT proxy launcher', 64)
     }
-    $deadline = [DateTime]::UtcNow.AddSeconds($config.ExitWaitSeconds)
+    $deadline = if ($config.ExitWaitSeconds -gt 0) { [DateTime]::UtcNow.AddSeconds($config.ExitWaitSeconds) } else { $null }
     do {
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Seconds 2
         # Re-read the package while waiting: the Store can update it again.
         $latestInstallation = Get-ChatGptInstallation
         if ($latestInstallation) { $installation = $latestInstallation }
@@ -474,10 +539,10 @@ if ($running.Count -gt 0) {
             $_.ExecutablePath -ine $installation.ExePath -or -not (Test-RunningProxy -Process $_ -ProxyUrl $proxyUrl)
         }).Count -eq 0) {
             Write-Host 'A current client with the configured proxy started while waiting.'
-            if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running }
+            if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running -ProxyUrl $proxyUrl }
             exit 0
         }
-    } while ($running.Count -gt 0 -and [DateTime]::UtcNow -lt $deadline)
+    } while ($running.Count -gt 0 -and ($null -eq $deadline -or [DateTime]::UtcNow -lt $deadline))
     if ($running.Count -gt 0) {
         Stop-WithMessage 'ChatGPT is still running. No processes were terminated. Fully quit it and try again.'
     }
@@ -502,23 +567,13 @@ if (-not $installation) { Stop-WithMessage 'Client installation is no longer ava
 $running = @(Get-RunningChatGptMainProcess -Installation $installation)
 if ($running.Count -gt 0) {
     if (@($running | Where-Object { $_.ExecutablePath -ine $installation.ExePath -or -not (Test-RunningProxy -Process $_ -ProxyUrl $proxyUrl) }).Count -eq 0) {
-        if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running }
+        if (-not $Startup) { Show-ChatGptWindow -Installation $installation -Processes $running -ProxyUrl $proxyUrl }
         exit 0
     }
     Stop-WithMessage 'A client without the requested proxy started concurrently. Fully quit it and try again.'
 }
 
-$bypassList = '<-loopback>;localhost;*.localhost;127.0.0.1;::1;10.*;169.254.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;*.local'
-$arguments = @(
-    "--proxy-server=$proxyUrl"
-    "--proxy-bypass-list=$bypassList"
-    '--disable-quic'
-)
-
-$env:HTTP_PROXY = $proxyUrl
-$env:HTTPS_PROXY = $proxyUrl
-$env:ALL_PROXY = $proxyUrl
-$env:NO_PROXY = 'localhost,127.0.0.1,::1'
+$arguments = Get-ClientArguments -ProxyUrl $proxyUrl
 
 try {
     if ($installation.Aumid) {

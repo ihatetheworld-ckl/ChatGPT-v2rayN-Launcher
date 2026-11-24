@@ -3,7 +3,9 @@
   "ProxyPort": 10808,
   "ProxyScheme": "http",
   "ConnectTimeoutMs": 2000,
-  "ExitWaitSeconds": 300,
+  "ExitWaitSeconds": 0,
   "StartupWaitSeconds": 0,
-  "LaunchVerifySeconds": 30
+  "LaunchVerifySeconds": 30,
+  "InteractiveWaitSeconds": 30,
+  "ProxyReadyChecks": 2
 }

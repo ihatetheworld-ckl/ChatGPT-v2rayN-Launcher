@@ -3,6 +3,7 @@ logs/
 backups/
 .launcher-test-*/
 Autostart.backup.json
+Accelerator-exclusions.local.txt
 *.log
 *.lnk
 

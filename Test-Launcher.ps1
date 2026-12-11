@@ -41,6 +41,7 @@ function Initialize-PackagedApplicationSupport {}
 function Start-Transcript {}
 function Start-Sleep {}
 function Write-NetworkDiagnostics {}
+function Update-LauncherShortcutIcons {}
 function Get-ChatGptInstallation {
     [pscustomobject]@{
         ExePath='C:\Mock\OpenAI.Codex_2\app\ChatGPT.exe'
@@ -162,6 +163,7 @@ try {
     } $probeDefinition
     Write-Host 'PASS ProxyHttpClassification (2xx and 401 accepted; redirects and errors rejected)'
     $testPath = Join-Path $testDir 'Launcher.ps1'
+    Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Shortcut-Icon.ps1') -Destination (Join-Path $testDir 'Shortcut-Icon.ps1')
     ($prefix + "`r`n" + $mocks + "`r`n" + $runtime) | Set-Content -LiteralPath $testPath -Encoding UTF8
     $powerShellExe = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
     $cases = @(

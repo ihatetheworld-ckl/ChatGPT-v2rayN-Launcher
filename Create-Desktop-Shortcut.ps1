@@ -1,10 +1,11 @@
 $ErrorActionPreference = 'Stop'
 
 try {
+    . (Join-Path $PSScriptRoot 'Shortcut-Icon.ps1')
     $sourceDir = Split-Path -Parent $MyInvocation.MyCommand.Path
     $installDir = Join-Path $env:LOCALAPPDATA 'ChatGPT-v2rayN-Launcher'
     # Validate all inputs before replacing any installed scripts.
-    $packageFiles = @('ChatGPT-v2rayN.bat', 'Launcher.ps1', 'README.txt', 'Launcher.config.json', 'Create-Desktop-Shortcut.ps1', 'Create-Desktop-Shortcut.bat', 'Launch-Hidden.vbs', 'Configure-Autostart.ps1')
+    $packageFiles = @('Shortcut-Icon.ps1', 'ChatGPT-v2rayN.bat', 'Launcher.ps1', 'README.txt', 'Launcher.config.json', 'Create-Desktop-Shortcut.ps1', 'Create-Desktop-Shortcut.bat', 'Launch-Hidden.vbs', 'Configure-Autostart.ps1')
     foreach ($name in $packageFiles) {
         if (-not (Test-Path -LiteralPath (Join-Path $sourceDir $name) -PathType Leaf)) {
             throw "Missing package file: $name"
@@ -121,52 +122,7 @@ try {
         Write-Host 'Could not export accelerator exclusion paths.' -ForegroundColor Yellow
     }
 
-    # Use the packaged multi-resolution icon instead of ExtractAssociatedIcon,
-    # which saves only one frame and becomes blurry when Explorer scales it.
-    $theme = 'light'
-    try {
-        $personalize = Get-ItemProperty -LiteralPath 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize' -ErrorAction Stop
-        if ([int]$personalize.AppsUseLightTheme -eq 0) {
-            $theme = 'dark'
-        }
-    } catch {
-        # The light variant is the safest default on a standard desktop.
-    }
-
-    $iconPath = Join-Path $installDir "ChatGPT-$($package.Version)-$theme.ico"
-    $resourceDir = Join-Path $package.InstallLocation 'app\resources'
-    $iconCandidates = @(
-        (Join-Path $resourceDir "chatgpt-app-$theme.ico"),
-        (Join-Path $resourceDir 'icon-chatgpt.ico')
-    )
-    $packagedIcon = $iconCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-    if ($packagedIcon) {
-        try {
-            Copy-Item -LiteralPath $packagedIcon -Destination $iconPath -Force
-        } catch {
-            # Store package resources can carry an encryption attribute that
-            # Copy-Item cannot reproduce outside WindowsApps. Rewriting the
-            # exact bytes keeps every ICO frame while dropping that attribute.
-            $iconBytes = [System.IO.File]::ReadAllBytes($packagedIcon)
-            [System.IO.File]::WriteAllBytes($iconPath, $iconBytes)
-        }
-    } else {
-        try {
-            Add-Type -AssemblyName System.Drawing
-            $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($chatGptExe)
-            if ($icon) {
-                $stream = New-Object System.IO.FileStream($iconPath, [System.IO.FileMode]::Create)
-                try {
-                    $icon.Save($stream)
-                } finally {
-                    $stream.Close()
-                    $icon.Dispose()
-                }
-            }
-        } catch {
-            Write-Host "Could not cache the ChatGPT icon: $($_.Exception.Message)" -ForegroundColor Yellow
-        }
-    }
+    $installation = [pscustomobject]@{ Package=$package; ExePath=$chatGptExe }
 
     $desktop = [Environment]::GetFolderPath('Desktop')
     $shortcutPath = Join-Path $desktop 'ChatGPT (v2rayN).lnk'
@@ -177,16 +133,12 @@ try {
     $shortcut.TargetPath = Join-Path $env:SystemRoot 'System32\wscript.exe'
     $shortcut.Arguments = '//B //Nologo "' + $hiddenLauncher + '"'
     $shortcut.WorkingDirectory = $installDir
-    if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-        $shortcut.IconLocation = "$iconPath,0"
-    } else {
-        $shortcut.IconLocation = "$chatGptExe,0"
-    }
     $shortcut.Description = 'Launch Codex/ChatGPT through v2rayN or bring its existing window to the foreground'
     $shortcut.WindowStyle = 7
     $shortcut.Save()
 
     & (Join-Path $installDir 'Configure-Autostart.ps1')
+    Update-LauncherShortcutIcons -Installation $installation -CacheDirectory $installDir
 
     Write-Host "Created: $shortcutPath" -ForegroundColor Green
     Write-Host "ChatGPT package: $($package.Name) $($package.Version)" -ForegroundColor Green

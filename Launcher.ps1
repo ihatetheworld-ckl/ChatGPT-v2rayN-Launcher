@@ -7,7 +7,9 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$launcherVersion = '2.8.0'
+$launcherVersion = '2.9.0'
+
+. (Join-Path $PSScriptRoot 'Shortcut-Icon.ps1')
 
 trap {
     Stop-WithMessage "Launcher failed: $($_.Exception.Message)"
@@ -445,6 +447,7 @@ if (-not $installation) {
 }
 
 $running = @(Get-RunningChatGptMainProcess -Installation $installation)
+if (-not $CheckOnly) { Update-LauncherShortcutIcons -Installation $installation }
 if (-not $CheckOnly) {
     Write-Host "Installed package: $($installation.Package.Name) $($installation.Package.Version)"
     foreach ($instance in $running) {
@@ -564,6 +567,7 @@ if ($running.Count -gt 0) {
 # Refresh after a login-time wait: another startup source may have raced us.
 $installation = Get-ChatGptInstallation
 if (-not $installation) { Stop-WithMessage 'Client installation is no longer available.' }
+Update-LauncherShortcutIcons -Installation $installation
 $running = @(Get-RunningChatGptMainProcess -Installation $installation)
 if ($running.Count -gt 0) {
     if (@($running | Where-Object { $_.ExecutablePath -ine $installation.ExePath -or -not (Test-RunningProxy -Process $_ -ProxyUrl $proxyUrl) }).Count -eq 0) {

@@ -1,6 +1,6 @@
 # ChatGPT / Codex v2rayN Launcher
 
-Windows 桌面客户端的代理启动器，当前版本 **2.8.0**。支持 Microsoft Store 安装的 `OpenAI.Codex`，并兼容部分旧版 ChatGPT 安装。
+Windows 桌面客户端的代理启动器，当前版本 **2.9.0**。支持 Microsoft Store 安装的 `OpenAI.Codex`，并兼容部分旧版 ChatGPT 安装。
 
 ## 功能
 
@@ -10,6 +10,7 @@ Windows 桌面客户端的代理启动器，当前版本 **2.8.0**。支持 Micr
 - 设置当前用户登录 Windows 后通过脚本启动，并禁用原客户端的打包应用自启动项。
 - 登录启动时先等待代理端口和 OpenAI API 经代理连通，再启动客户端；默认持续等待。
 - 保留启动日志、升级备份和原生自启动状态恢复入口。
+- 每次正常启动或登录启动时检查已有快捷方式图标，自动缓存当前客户端官方图标并刷新桌面，避免图标指向更新后失效的安装路径。
 
 ## 使用
 
@@ -46,6 +47,8 @@ Windows 桌面客户端的代理启动器，当前版本 **2.8.0**。支持 Micr
 
 2.8.0 针对 `OpenAI.Codex` 26.1117.4957.0 加固：重新激活窗口也携带代理参数，避免更新竞态导致无代理启动；窗口前置被 Windows 拒绝时不再误报启动失败。
 
+2.9.0 为桌面和登录启动快捷方式加入图标自动修复。图标按客户端版本、主题和内容缓存到安装目录；缓存丢失或损坏时自动修复，正常时不改写快捷方式。图标修复不会改变启动目标或参数，失败也不会阻止客户端启动；`-CheckOnly` 不会修改图标。
+
 ## 加速器兼容
 
 - 使用固定 Chromium 代理和 `--disable-quic`；启动器进程覆盖继承的代理环境变量，清除远程地址和通配符旁路。
@@ -70,6 +73,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Launcher.ps1 -CheckOnl
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Launcher.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Test-Shortcut-Icon.ps1
 ```
 
 测试需要 Windows、Windows PowerShell 5.1 和可用的 Windows Script Host。桌面集成测试应在正常用户会话中运行。
